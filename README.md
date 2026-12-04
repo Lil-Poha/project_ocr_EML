@@ -1,4 +1,68 @@
-# Проект 
+# OCR русской рукописи
+
+В репозитории два OCR-подпроекта с отдельными командами и весами.
+
+| Подпроект | Архитектура | Команда | Веса по умолчанию |
+|---|---|---|---|
+| [Backbone OCR](ml/backbone_ocr/) | ResNet из torchvision + BiLSTM + CTC | `python -m ml.backbone_ocr` | `artifacts/backbone_ocr/` |
+| [Custom OCR](ml/custom_ocr/) | Самописная CNN + BiLSTM + CTC | `python -m ml.custom_ocr` | `artifacts/custom_ocr/` |
+
+У обеих моделей общие подготовка данных, алфавит и метрики CER/WER.
+Для локального запуска используй окружение с PyTorch, torchvision, OpenCV, pandas
+и Pillow. В Windows PowerShell его можно активировать командой `.\venv\Scripts\Activate.ps1`.
+
+## Размеченные данные
+
+[Cyrillic Handwriting Dataset](https://www.kaggle.com/datasets/constantinwerner/cyrillic-handwriting-dataset)
+содержит 73 830 изображений русских рукописных слов и коротких фраз с транскрипциями.
+Скачай архив через кнопку Download на Kaggle или через настроенный Kaggle CLI.
+
+```powershell
+kaggle datasets download -d constantinwerner/cyrillic-handwriting-dataset -p data/raw/kaggle --unzip
+python -m ml.data.prepare_kaggle --root data/raw/kaggle
+```
+
+В корне распакованного набора должны быть `train.tsv`, `test.tsv` и папки с изображениями.
+Подготовка выделяет 10% исходного train для валидации с фиксированным seed,
+сохраняет отдельный test и строит общий алфавит из опубликованных транскрипций.
+Разбиение на train и val выполняется по изображениям, так как TSV содержит имена файлов и текст.
+Для локальной разметки из Excel можно передать свои `--labels` и `--charset`.
+
+## Обучение и распознавание
+
+Стартовый запуск для GTX 1660 Ti с 6 ГБ VRAM использует ResNet18, высоту 32 и батч из четырёх изображений. Первый запуск скачивает веса ImageNet.
+
+```powershell
+python -m ml.backbone_ocr --device cuda train --height 32 --batch-size 4 --epochs 1 --limit 256 --out artifacts/backbone_smoke
+python -m ml.backbone_ocr --device cuda train --height 32 --batch-size 4 --epochs 10
+python -m ml.backbone_ocr --device cuda evaluate --batch-size 4 --checkpoint artifacts/backbone_ocr/best.pt
+python -m ml.backbone_ocr predict --checkpoint artifacts/backbone_ocr/best.pt path/to/line.jpg
+python -m ml.backbone_ocr predict --checkpoint artifacts/backbone_ocr/best.pt --page path/to/page.jpg
+```
+
+По умолчанию устройство выбирается автоматически. При нехватке видеопамяти
+снизь `--batch-size` до 2. `best.pt` выбирается по CER на валидации,
+а `last.pt` содержит веса последней эпохи. CER и WER выводятся как доли.
+Режим `--page` выделяет строки на ровной одноколоночной фотографии и печатает
+их сверху вниз. Наклон, сильная перспектива и сложная вёрстка могут приводить
+к ошибкам нарезки. Данные Kaggle используются для обучения распознаванию отдельных фрагментов.
+
+Для самописной CRNN доступны те же команды `train`, `evaluate` и `predict`
+через `python -m ml.custom_ocr`. Для сравнения используй одинаковые файлы
+разметки и одинаковый тестовый split обеих моделей. Веб-сервис пока работает через заглушку.
+
+### Итоговая оценка на данных заказчика
+
+Обучай модель на Kaggle по команде выше. Для отдельной оценки передай
+существующую разметку заказчика и её алфавит. `--split all` берёт все строки из
+этого CSV независимо от старых меток train, val и test. Предсказания декодируются
+по алфавиту весов, а эталонные транскрипции — по алфавиту данных заказчика.
+
+```powershell
+python -m ml.backbone_ocr --device cuda evaluate --checkpoint artifacts/backbone_ocr/best.pt --labels data/processed/labels.csv --charset data/processed/charset.json --split all --batch-size 4
+```
+
+## Исходный план команды
 
 
 ## Задачи
@@ -77,59 +141,18 @@
 5. **Checkpoint:** словарь из `state_dict`, алфавита и параметров архитектуры.
 6. **Один split train / val / test** для всех моделей, иначе результаты нельзя сравнивать.
 
-## Структура
-```
-project_ocr_EML/
-├── data/                          # данные, в git не попадают (кроме .gitkeep)
-│   ├── raw/                       
-│   │   ├── dataset/               # ВАЖНО! Сюда кладём папки с картинками: 32_1, 32_2, ...
-│   │   └── teacher/               # ВАЖНО! Сюда кладём Excel-файлы с разметкой: 32_1.xlsx, 32_2.xlsx, ...
-│   ├── processed/                 # labels.csv, charset.json (результат подготовки)
-│   └── splits/                    # train.csv, val.csv, test.csv
-│
-├── ml/
-│   ├── configs/                   # yaml: гиперпараметры, пути, высота картинки
-│   ├── data/                      # КОД работы с данными
-│   │   ├── prepare.py             # сборка labels.csv из Excel и папок
-│   │   ├── charset.py             # алфавит: символ <-> номер (blank = 0)
-│   │   └── dataset.py             # Dataset + collate_fn
-│   ├── models/                  
-│   │   ├── cnn.py                 # своя CNN (готово)
-│   │   ├── rnn.py                 # BiLSTM
-│   │   ├── crnn.py                # CNN + BiLSTM + линейный слой
-│   │   ├── backbone.py            # готовый ResNet, адаптированный под текст
-│   │   ├── crnn_pretrained.py     # CRNN с готовым backbone
-│   │   └── trocr.py               # обёртка над TrOCR
-│   ├── losses/
-│   │   └── ctc.py                 # обёртка над CTC loss
-│   ├── decoding/
-│   │   └── greedy.py              # схлопнуть повторы, убрать blank
-│   ├── metrics/
-│   │   └── cer_wer.py             # CER и WER
-│   ├── notebooks/                 # личные эксперименты (имя_эксперимент.ipynb)
-│   ├── train.py                   # цикл обучения, сохранение best.pt и last.pt
-│   ├── evaluate.py                # оценка на test
-│   ├── trocr_eval.py              # прогон TrOCR для сравнения
-│   └── export.py                  # экспорт весов (потом, ONNX)
-│
-├── services/                      # сайт (заглушки, потом реальная модель)
-│   ├── frontend/                  # страница загрузки фото
-│   ├── gateway/                   # API: принимает фото, оркестрирует
-│   ├── preprocessing/             # нарезка листа на строки (позже)
-│   └── recognizer/                # грузит веса, делает инференс
-│
-├── artifacts/                     # веса моделей (в .gitignore)
-│   └── crnn_v1/
-│       ├── best.pt
-│       └── config.yaml
-│
-├── tests/                         # test_cnn.py: проверка форм на torch.randn
-│
-├── .gitignore                    
-├── README.md                      
-├── requirements.txt               # зависимости (torch ставить по pytorch.org)
-└── docker-compose.yml             # запуск сервисов вместе
-```
+## Структура репозитория
+
+- `ml/backbone_ocr/` — адаптированный ResNet и CRNN.
+- `ml/custom_ocr/` — самописная CNN и CRNN.
+- `ml/models/` — общий BiLSTM и совместимые импорты архитектур.
+- `ml/data/` — подготовка Excel и Kaggle, алфавит, Dataset и нарезка страниц.
+- `ml/ocr_cli.py` — обучение CTC, метрики, загрузка весов и распознавание.
+- `data/` — исходные данные и обработанная разметка.
+- `artifacts/` — веса локальных запусков.
+- `services/` — frontend, gateway и recognizer.
+- `tests/` — проверки OCR.
+
 ## Запуск сервиса
 Нужен запущенный Docker Desktop. Из корня репозитория:
 ```bash

@@ -1,27 +1,34 @@
 import cv2, numpy as np, pandas as pd, torch
+from PIL import Image
 from torch.utils.data import Dataset
 from .charset import Charset
 
+def image_tensor(img, height, max_width, min_width=1):
+    width = min(max(min_width, round(img.shape[1] * height / img.shape[0])), max_width)
+    img = cv2.resize(img, (width, height), interpolation=cv2.INTER_AREA)
+    return torch.from_numpy(img.astype(np.float32) / 127.5 - 1)[None]
+
+
 class HTRDataset(Dataset):
-    def __init__(self, csv, charset_path, split, height=64, max_width=1024, transform=None):
-        df = pd.read_csv(csv)
-        self.df = df[df.split == split].reset_index(drop=True)
+    def __init__(self, csv, charset_path, split, height=64, max_width=1024, transform=None,
+                 min_width=1):
+        df = pd.read_csv(csv, dtype=str, keep_default_na=False)
+        self.df = (df if split == "all" else df[df.split == split]).reset_index(drop=True)
         self.charset = Charset.load(charset_path)
         self.h, self.maxw, self.transform = height, max_width, transform
+        self.min_width = min_width
 
     def __len__(self):
         return len(self.df)
 
     def __getitem__(self, i):
         r = self.df.iloc[i]
-        img = cv2.imread(r.path, cv2.IMREAD_GRAYSCALE)
+        with Image.open(r.path) as image:
+            img = np.array(image.convert("L"))
         if self.transform:
             img = self.transform(img)               # аугментации позже
-        w = min(max(1, round(img.shape[1] * self.h / img.shape[0])), self.maxw)
-        img = cv2.resize(img, (w, self.h), interpolation=cv2.INTER_AREA)
-        img = (img.astype(np.float32) / 255 - 0.5) / 0.5          # [-1, 1], фон ≈ +1
         target = torch.tensor(self.charset.encode(r.text), dtype=torch.long)
-        return torch.from_numpy(img)[None], target                # (1, H, W), (L,)
+        return image_tensor(img, self.h, self.maxw, self.min_width), target
 
 def collate_fn(batch):
     imgs, targets = zip(*batch)
