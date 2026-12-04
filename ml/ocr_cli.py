@@ -1,6 +1,7 @@
 """Shared CTC training, evaluation and single-line inference."""
 
 import argparse
+import csv
 from pathlib import Path
 
 import numpy as np
@@ -35,17 +36,24 @@ def make_loader(args, split, image_config):
 
 
 @torch.inference_mode()
-def evaluate(model, loader, charset, device, reference_charset=None):
+def evaluate(model, loader, charset, device, reference_charset=None, report=None):
     model.eval()
     reference_charset = reference_charset or charset
     char_errors = word_errors = characters = words = 0
+    dataset = loader.dataset
+    paths = iter(dataset.dataset.df.path.iloc[dataset.indices] if isinstance(dataset, Subset)
+                 else dataset.df.path) if report else None
     for images, targets, target_lengths, widths in loader:
         best_paths = model(images.to(device)).argmax(dim=-1).T.cpu()
         for path, width, target, size in zip(best_paths, model.output_lengths(widths), targets, target_lengths):
             expected = reference_charset.decode(target[:size].tolist())
             actual = charset.decode_ctc(path[:width].tolist())
-            char_errors += edit_distance(expected, actual)
-            word_errors += edit_distance(expected.split(), actual.split())
+            char_edits = edit_distance(expected, actual)
+            word_edits = edit_distance(expected.split(), actual.split())
+            char_errors += char_edits
+            word_errors += word_edits
+            if report:
+                report.writerow((next(paths), expected, actual, char_edits, word_edits))
             characters += len(expected)
             words += len(expected.split())
     return char_errors / characters, word_errors / words
@@ -55,6 +63,28 @@ def save_checkpoint(path, checkpoint):
     temporary = path.with_suffix(".tmp")
     torch.save(checkpoint, temporary)
     temporary.replace(path)
+
+
+def initialize_from_checkpoint(model_type, architecture, path, charset):
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    if checkpoint["architecture"] != architecture:
+        raise ValueError(f"Checkpoint belongs to {checkpoint['architecture']} OCR")
+    config = dict(checkpoint["model_config"], num_classes=len(charset))
+    if architecture == "backbone":
+        config["pretrained"] = False
+    model = model_type(**config)
+    original_charset = Charset(checkpoint["alphabet"])
+    weights = checkpoint["state_dict"]
+    head = model.fc.state_dict()
+    with torch.no_grad():
+        for new_index, char in enumerate(charset.itos):
+            old_index = original_charset.stoi.get(char)
+            if old_index is not None:
+                head["weight"][new_index].copy_(weights["fc.weight"][old_index])
+                head["bias"][new_index].copy_(weights["fc.bias"][old_index])
+    model.load_state_dict(dict(weights, **{f"fc.{key}": value for key, value in head.items()}))
+    print(f"Initialized from {path} (epoch={checkpoint['epoch']})", flush=True)
+    return model, checkpoint["image_config"]
 
 
 def train(model, args, charset, image_config, device):
@@ -132,6 +162,7 @@ def run(architecture, model_type):
     fit.add_argument("--max-width", type=int, default=1024)
     fit.add_argument("--hidden-size", type=int, default=256)
     fit.add_argument("--out", type=Path, default=Path("artifacts") / f"{architecture}_ocr")
+    fit.add_argument("--init-checkpoint", type=Path, help="Fine-tune an existing OCR checkpoint")
     if architecture == "backbone":
         from .backbone_ocr.backbone import RESNETS
         fit.add_argument("--backbone", choices=RESNETS, default="resnet18")
@@ -143,6 +174,7 @@ def run(architecture, model_type):
     predict.add_argument("image", type=Path)
     predict.add_argument("--page", action="store_true", help="Split a straight page into lines")
     score.add_argument("--split", choices=("val", "test", "all"), default="test")
+    score.add_argument("--predictions", type=Path, help="Save per-image predictions and edit counts")
     args = parser.parse_args()
     device = args.device
     if device == "auto":
@@ -156,12 +188,18 @@ def run(architecture, model_type):
         if architecture == "backbone":
             config.update(backbone=args.backbone, last_layer=args.last_layer,
                           pretrained=not args.no_pretrained)
-        print(f"Preparing {architecture} OCR on {device} (pretrained={config.get('pretrained', False)})",
-              flush=True)
-        model = model_type(**config)
+        image_config = dict(height=args.height, max_width=args.max_width, min_width=4)
+        if args.init_checkpoint:
+            if args.out.resolve() == args.init_checkpoint.resolve().parent:
+                parser.error("Choose a different --out directory for fine-tuning")
+            model, image_config = initialize_from_checkpoint(model_type, architecture,
+                                                            args.init_checkpoint, charset)
+        else:
+            print(f"Preparing {architecture} OCR on {device} "
+                  f"(pretrained={config.get('pretrained', False)})", flush=True)
+            model = model_type(**config)
         if getattr(args, "freeze_backbone", False):
             model.freeze_backbone()
-        image_config = dict(height=args.height, max_width=args.max_width, min_width=4)
         args.architecture = architecture
         train(model, args, charset, image_config, device)
         return
@@ -178,7 +216,13 @@ def run(architecture, model_type):
     if args.command == "evaluate":
         reference_charset = Charset.load(args.charset)
         loader = make_loader(args, args.split, image_config)
-        cer, wer = evaluate(model, loader, charset, device, reference_charset)
+        if args.predictions:
+            with args.predictions.open("w", encoding="utf-8-sig", newline="") as file:
+                report = csv.writer(file)
+                report.writerow(("path", "reference", "prediction", "char_edits", "word_edits"))
+                cer, wer = evaluate(model, loader, charset, device, reference_charset, report)
+        else:
+            cer, wer = evaluate(model, loader, charset, device, reference_charset)
         print(f"{args.split} CER={cer:.4f} WER={wer:.4f}")
     else:
         with Image.open(args.image) as image:
